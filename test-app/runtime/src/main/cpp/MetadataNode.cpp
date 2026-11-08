@@ -2058,14 +2058,15 @@ void MetadataNode::BuildMetadata(const string& filesPath) {
     }
     fseek(f, 0, SEEK_END);
     int lenNodes = ftell(f);
-    if (lenNodes < 0 ||
+    if (lenNodes <= 0 ||
         (static_cast<size_t>(lenNodes) % sizeof(MetadataTreeNodeRawData)) != 0) {
         fclose(f);
         stringstream ss;
         ss << "Metadata file " << nodesFile << " is " << lenNodes
-           << " bytes, which is not a whole number of "
+           << " bytes; it must contain at least one "
            << sizeof(MetadataTreeNodeRawData)
-           << "-byte records. The metadata is truncated or corrupt.";
+           << "-byte record and a whole number of them."
+           << " The metadata is missing, truncated, or corrupt.";
         throw NativeScriptException(ss.str());
     }
     char* nodes = new char[lenNodes];
@@ -2129,6 +2130,11 @@ void MetadataNode::BuildMetadata(uint32_t nodesLength, uint8_t* nodeData, uint32
 void MetadataNode::CreateTopLevelNamespaces(Isolate* isolate, const Local<Object>& global) {
     auto context = isolate->GetCurrentContext();
     auto root = s_metadataReader.GetRoot();
+
+    if (root == nullptr || root->children == nullptr) {
+        throw NativeScriptException(
+            "Cannot create top-level namespaces: the metadata tree is not built.");
+    }
 
     const auto& children = *root->children;
 

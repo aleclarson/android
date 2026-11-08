@@ -277,6 +277,9 @@ MetadataTreeNode *MetadataReader::GetOrCreateTreeNodeByName(const string &classN
     StateLock lock(m_stateMutex);
 
     MetadataTreeNode * treeNode = GetRoot();
+    if (treeNode == nullptr) {
+        throw NativeScriptException("Cannot look up a type name: the metadata tree is not built.");
+    }
 
     int arrayIdx = -1;
     string arrayName = "[";
