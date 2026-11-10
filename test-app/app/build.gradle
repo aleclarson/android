@@ -388,6 +388,7 @@ dependencies {
     //noinspection KtxExtensionAvailable
     implementation "androidx.fragment:fragment:$androidXFragmentVersion"
     implementation "androidx.transition:transition:$androidXTransitionVersion"
+    implementation "com.google.android.exoplayer:exoplayer:2.17.1"
 
     def useV8Symbols = false
 
@@ -1077,7 +1078,7 @@ task generateTypescriptDefinitions(type: BuildToolTask) {
     if (!findProject(':dts-generator').is(null)) {
         rootPath = Paths.get(project(':dts-generator').projectDir.path, "build/libs").toString()
         dependsOn ':dts-generator:jar'
-        inputs.files(tasks.getByPath(':dts-generator:jar'))
+        inputs.files { tasks.getByPath(':dts-generator:jar') }
     }
 
     def paramz = new ArrayList<String>()

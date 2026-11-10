@@ -82,22 +82,33 @@ public class DexFactory {
         String fullClassName = className.replace("$", "_");
         String originalFullClassName = fullClassName;
 
+        // Every anonymous `new Interface({...})` proxy of the same interface
+        // requests the same com.tns.gen.<interface> name, but a pre-generated
+        // binding class carries only the overrides of the one site the static
+        // binding generator kept (later sites are deduplicated away). The
+        // supplied override set shapes which methods must exist, so anonymous
+        // interface proxies cannot reuse a class that wasn't built from this
+        // exact set — the content-keyed generation path below handles them.
+        boolean isAnonymousInterfaceProxy = isInterface && fullClassName.startsWith(COM_TNS_GEN_PREFIX);
+
         // try to get pre-generated binding classes
-        try {
-            if (logger.isEnabled()) {
-                logger.write("getting pre-generated proxy class with name:  " + fullClassName.replace("-", "_"));
-            }
+        if (!isAnonymousInterfaceProxy) {
+            try {
+                if (logger.isEnabled()) {
+                    logger.write("getting pre-generated proxy class with name:  " + fullClassName.replace("-", "_"));
+                }
 
-            Class<?> pregeneratedClass = classLoader.loadClass(fullClassName.replace("-", "_"));
+                Class<?> pregeneratedClass = classLoader.loadClass(fullClassName.replace("-", "_"));
 
-            if (logger.isEnabled()) {
-                logger.write("Pre-generated class found:  " + fullClassName.replace("-", "_"));
-            }
+                if (logger.isEnabled()) {
+                    logger.write("Pre-generated class found:  " + fullClassName.replace("-", "_"));
+                }
 
-            return pregeneratedClass;
-        } catch (Exception e) {
-            if (logger.isEnabled()) {
-                logger.write("Pre-generated class not found:  " + fullClassName.replace("-", "_"));
+                return pregeneratedClass;
+            } catch (Exception e) {
+                if (logger.isEnabled()) {
+                    logger.write("Pre-generated class not found:  " + fullClassName.replace("-", "_"));
+                }
             }
         }
         //
@@ -105,10 +116,6 @@ public class DexFactory {
         // new: com.tns.gen.android.widget.DatePicker_MyActivity_59_56_
         // old: com.tns.tests.Button1_fMyActivity_l56_c44__MyButton
         // ne1: com.tns.tests.Button1_MyActivity_58_44_MyButton_0
-        Class<?> existingClass = this.injectedDexClasses.get(fullClassName);
-        if (existingClass != null) {
-            return existingClass;
-        }
 
         String classToProxy;
         if (!baseClassName.isEmpty()) {
@@ -137,6 +144,22 @@ public class DexFactory {
         // The digest carries the contents into the file name.
         String contentDigest = computeContentDigest(classToProxy, methodOverrides, implementedInterfaces, isInterface);
 
+        // Anonymous interface proxies derive their generated class name from
+        // the interface alone, but the supplied override set shapes the
+        // generated methods, so the runtime class identity must carry the
+        // same content digest the dex file name already does; otherwise a
+        // second proxy of the same interface with different overrides would
+        // silently reuse the first one's class.
+        String proxyClassKey = fullClassName;
+        if (isInterface && !isNamedProxy && contentDigest != null) {
+            proxyClassKey = fullClassName + "_" + contentDigest;
+        }
+
+        Class<?> existingClass = this.injectedDexClasses.get(proxyClassKey);
+        if (existingClass != null) {
+            return existingClass;
+        }
+
         File dexFile = this.getDexFile(desiredDexClassName, contentDigest);
 
         // generate dex file
@@ -148,7 +171,7 @@ public class DexFactory {
 
             String dexFilePath;
             if (isInterface && !isNamedProxy) {
-                dexFilePath = this.generateDex(name, contentDigest, classToProxy, methodOverrides, implementedInterfaces, isInterface);
+                dexFilePath = this.generateDex(proxyClassKey, contentDigest, classToProxy, methodOverrides, implementedInterfaces, isInterface);
             } else {
                 dexFilePath = this.generateDex(desiredDexClassName, contentDigest, classToProxy, methodOverrides, implementedInterfaces, isInterface);
             }
@@ -182,7 +205,7 @@ public class DexFactory {
         jarFile.setReadOnly();
 
         Class<?> result = null;
-        String classNameToLoad = isInterface ? fullClassName : desiredDexClassName;
+        String classNameToLoad = isInterface ? proxyClassKey : desiredDexClassName;
 
         if (injectIntoParentClassLoader && classLoader instanceof BaseDexClassLoader
                 && injectDexIntoClassLoader((BaseDexClassLoader) classLoader, jarFilePath)) {
@@ -199,7 +222,7 @@ public class DexFactory {
         }
 
         classStorageService.storeClass(result.getName(), result);
-        this.injectedDexClasses.put(originalFullClassName, result);
+        this.injectedDexClasses.put(proxyClassKey, result);
 
         return result;
     }

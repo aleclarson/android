@@ -2,6 +2,9 @@ package com.tns.bindings;
 
 import java.util.*;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+
 import org.ow2.asmdex.*;
 import org.ow2.asmdex.structureCommon.*;
 
@@ -25,6 +28,17 @@ public class Dump {
     static final String initInstanceMethodName = "initInstance";
 
     static final StringBuffer methodDescriptorBuilder = new StringBuffer();
+
+    // signature -> binary name of the interface that declared the method.
+    // Populated while collecting abstract methods so that desugared default
+    // interface methods (which look abstract post-D8/R8) can be bridged to
+    // their <Interface>$-CC default implementation instead of routing to JS.
+    private final HashMap<String, String> interfaceMethodOwners = new HashMap<String, String>();
+
+    // signature -> "Liface/$-CC;|methodName" for abstract-looking methods that
+    // are actually desugared interface defaults and were not supplied by the
+    // implementation object; those are bridged to the -CC companion instead.
+    private final HashMap<String, String> desugaredDefaults = new HashMap<String, String>();
 
 
     /**
@@ -262,6 +276,9 @@ public class Dump {
                         }
                         result.add(m);
                         alreadyAddedMethods.add(sig);
+                        if (currentType.isInterface()) {
+                            interfaceMethodOwners.put(sig, currentType.getName());
+                        }
                     }
                 } else if (!concreteMethods.contains(sig)) {
                     concreteMethods.add(sig);
@@ -288,6 +305,11 @@ public class Dump {
         }
 
         boolean isApplicationClass = isApplicationClass(clazz);
+
+        HashSet<ClassDescriptor> defaultMethodSources = new HashSet<ClassDescriptor>(interfacesToImplement);
+        if (clazz.isInterface()) {
+            defaultMethodSources.add(clazz);
+        }
 
         if (!clazz.isInterface()) {
             HashMap<String, MethodDescriptor> finalMethods = new HashMap<String, MethodDescriptor>();
@@ -317,7 +339,31 @@ public class Dump {
                     }
                 }
 
+                for (ClassDescriptor iface : clazz.getInterfaces()) {
+                    defaultMethodSources.add(iface);
+                }
+
                 clazz = clazz.getSuperclass();
+            }
+        }
+
+        collectDefaultInterfaceMethods(defaultMethodSources, methodOverrides, result);
+
+        // Interface methods that came back abstract may in fact be default
+        // methods whose bodies D8/R8 desugared into an <Interface>$-CC
+        // companion class. A proxy that omits them throws AbstractMethodError
+        // when invoked, and a callJSMethod stub routes them into JavaScript,
+        // so unsupplied ones are instead bridged to their -CC default.
+        desugaredDefaults.clear();
+        for (MethodDescriptor m : result) {
+            String sig = getMethodSignature(m);
+            String ifaceName = interfaceMethodOwners.get(sig);
+            if (ifaceName == null || (methodOverrides != null && methodOverrides.contains(m.getName()))) {
+                continue;
+            }
+            String ccTarget = findDesugaredDefault(ifaceName, m.getName());
+            if (ccTarget != null) {
+                desugaredDefaults.put(sig, ccTarget);
             }
         }
 
@@ -325,6 +371,49 @@ public class Dump {
 
         //For debugging
         //return new Method[] { result.get(0) };
+    }
+
+    /**
+     * Collects explicitly requested default (non-abstract) methods of the given
+     * interfaces and their super-interfaces so the generated proxy overrides
+     * them and the calls reach the supplied JavaScript implementations.
+     * Defaults the implementation object did not name are left untouched, so
+     * they keep their native behavior instead of routing into JavaScript.
+     */
+    private void collectDefaultInterfaceMethods(HashSet<ClassDescriptor> interfaces, HashSet<String> methodOverrides, List<MethodDescriptor> result) {
+        Set<String> supportedSignatures = new HashSet<String>();
+        for (MethodDescriptor md : result) {
+            supportedSignatures.add(getMethodSignature(md));
+        }
+
+        Set<String> visitedInterfaces = new HashSet<String>();
+        Deque<ClassDescriptor> typesToProcess = new ArrayDeque<ClassDescriptor>(interfaces);
+
+        while (!typesToProcess.isEmpty()) {
+            ClassDescriptor currentType = typesToProcess.pollFirst();
+            if (!currentType.isInterface() || !visitedInterfaces.add(currentType.getName())) {
+                continue;
+            }
+
+            for (MethodDescriptor m : currentType.getDeclaredMethods()) {
+                if (m.isAbstract() || m.isStatic() || m.isPrivate() || m.isSynthetic()) {
+                    continue;
+                }
+                if (methodOverrides != null && !methodOverrides.contains(m.getName())) {
+                    continue;
+                }
+
+                String sig = getMethodSignature(m);
+                if (supportedSignatures.add(sig)) {
+                    m.setAsInterfaceMethod();
+                    result.add(m);
+                }
+            }
+
+            for (ClassDescriptor parentInterface : currentType.getInterfaces()) {
+                typesToProcess.add(parentInterface);
+            }
+        }
     }
 
     private static boolean isMethodSupported(MethodDescriptor method, HashMap<String, MethodDescriptor> finalMethods) {
@@ -541,12 +630,89 @@ public class Dump {
             }
         }
 
-        if (!isApplicationClass(classTo) || !method.getName().equals("onCreate")) {
-            generateCallOverrideBlock(mv, method, thisRegister, classSignature, tnsClassSignature);
+        String sig = getMethodSignature(method);
+        String ccTarget = desugaredDefaults.get(sig);
+        if (ccTarget != null) {
+            generateDesugaredDefaultCall(mv, method, interfaceMethodOwners.get(sig), ccTarget, thisRegister);
+            generateReturnFromDesugaredDefault(mv, method.getReturnType(), 1);
+        } else {
+            if (!isApplicationClass(classTo) || !method.getName().equals("onCreate")) {
+                generateCallOverrideBlock(mv, method, thisRegister, classSignature, tnsClassSignature);
+            }
+            generateReturnFromObject(mv, method.getReturnType(), thisRegister, 1);
         }
-        generateReturnFromObject(mv, method.getReturnType(), thisRegister, 1);
 
         mv.visitEnd();
+    }
+
+    /**
+     * Returns "L<iface>/$-CC;|<companion method name>" when the declaring
+     * interface has a desugared default body for the given method, else null.
+     */
+    private String findDesugaredDefault(String ifaceName, String methodName) {
+        String ccBinaryName = ifaceName + "$-CC";
+        try {
+            Class<?> cc = Class.forName(ccBinaryName);
+            for (Method cm : cc.getDeclaredMethods()) {
+                int mods = cm.getModifiers();
+                if (!Modifier.isStatic(mods) || !Modifier.isPublic(mods)) {
+                    continue;
+                }
+                if (cm.getName().equals("$default$" + methodName) || cm.getName().equals(methodName + "$default") || cm.getName().equals(methodName)) {
+                    return "L" + ccBinaryName.replace('.', '/') + ";|" + cm.getName();
+                }
+            }
+        } catch (Throwable t) {
+            // no companion class -> genuinely abstract interface method
+        }
+        return null;
+    }
+
+    /**
+     * Emits `invoke-static <Iface>$-CC.<companion>(this, <params>)` so the
+     * unsupplied desugared default keeps its native behavior.
+     */
+    private void generateDesugaredDefaultCall(MethodVisitor mv, MethodDescriptor method, String ifaceName, String ccTarget, int thisRegister) {
+        String[] parts = ccTarget.split("\\|");
+        // asmdex method signatures are dex protos: return type first, then
+        // the argument types in order — the companion takes `this` first.
+        ClassDescriptor[] paramTypes = method.getParameterTypes();
+        StringBuffer sig = new StringBuffer();
+        getDexDescriptor(sig, method.getReturnType());
+        sig.append('L').append(ifaceName.replace('.', '/')).append(';');
+        for (ClassDescriptor p : paramTypes) {
+            getDexDescriptor(sig, p);
+        }
+
+        int[] regs = new int[1 + paramTypes.length * 2];
+        regs[0] = thisRegister;
+        int idx = 1;
+        int reg = thisRegister + 1;
+        for (ClassDescriptor p : paramTypes) {
+            regs[idx++] = reg;
+            if (p.equals(ClassDescriptor.LONG) || p.equals(ClassDescriptor.DOUBLE)) {
+                regs[idx++] = reg + 1;
+                reg += 2;
+            } else {
+                reg += 1;
+            }
+        }
+        mv.visitMethodInsn(org.ow2.asmdex.Opcodes.INSN_INVOKE_STATIC, parts[0], parts[1], sig.toString(), java.util.Arrays.copyOf(regs, idx));
+    }
+
+    private void generateReturnFromDesugaredDefault(MethodVisitor mv, ClassDescriptor returnType, int valueRegister) {
+        if (returnType.equals(ClassDescriptor.VOID)) {
+            mv.visitInsn(org.ow2.asmdex.Opcodes.INSN_RETURN_VOID);
+        } else if (returnType.equals(ClassDescriptor.LONG) || returnType.equals(ClassDescriptor.DOUBLE)) {
+            mv.visitIntInsn(org.ow2.asmdex.Opcodes.INSN_MOVE_RESULT_WIDE, valueRegister);
+            mv.visitIntInsn(org.ow2.asmdex.Opcodes.INSN_RETURN_WIDE, valueRegister);
+        } else if (returnType.isPrimitive()) {
+            mv.visitIntInsn(org.ow2.asmdex.Opcodes.INSN_MOVE_RESULT, valueRegister);
+            mv.visitIntInsn(org.ow2.asmdex.Opcodes.INSN_RETURN, valueRegister);
+        } else {
+            mv.visitIntInsn(org.ow2.asmdex.Opcodes.INSN_MOVE_RESULT_OBJECT, valueRegister);
+            mv.visitIntInsn(org.ow2.asmdex.Opcodes.INSN_RETURN_OBJECT, valueRegister);
+        }
     }
 
     private boolean isApplicationClass(ClassDescriptor clazz) {

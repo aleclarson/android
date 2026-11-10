@@ -170,7 +170,11 @@ jclass CallbackHandlers::ResolveClass(Isolate *isolate, const string &baseClassN
                                       const string &fullClassName,
                                       const Local<Object> &implementationObject, bool isInterface) {
     JEnv env;
-    jclass globalRefToGeneratedClass = env.CheckForClassInCache(fullClassName);
+    // Interface proxies of the same interface may carry different method
+    // overrides, which this name-keyed cache cannot see; the runtime class
+    // identity is content-keyed on the Java side instead.
+    jclass globalRefToGeneratedClass = isInterface ? nullptr
+                                                   : env.CheckForClassInCache(fullClassName);
 
     if (globalRefToGeneratedClass == nullptr) {
 
@@ -193,7 +197,8 @@ jclass CallbackHandlers::ResolveClass(Isolate *isolate, const string &baseClassN
                                                               implementedInterfaces,
                                                               isInterface);
 
-        globalRefToGeneratedClass = env.InsertClassIntoCache(fullClassName, generatedClass);
+        globalRefToGeneratedClass = isInterface ? generatedClass
+                                                : env.InsertClassIntoCache(fullClassName, generatedClass);
 
         env.DeleteGlobalRef(methodOverrides);
         env.DeleteGlobalRef(implementedInterfaces);

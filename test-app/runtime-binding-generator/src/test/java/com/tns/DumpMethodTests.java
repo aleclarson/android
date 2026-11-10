@@ -187,6 +187,115 @@ public class DumpMethodTests {
         Assert.assertEquals(expectedTestMethodName, TestMethodName);
     }
 
+    private MethodDescriptor[] invokeGetSupportedMethods(Class<?> clazz, HashSet<String> overrides, HashSet<ClassDescriptor> interfaces) throws NoSuchMethodException, InvocationTargetException, IllegalAccessException {
+        Method m = Dump.class.getDeclaredMethod("getSupportedMethods", ClassDescriptor.class, HashSet.class, HashSet.class);
+        m.setAccessible(true);
+
+        return (MethodDescriptor[]) m.invoke(this.dump, new ClassInfo(clazz), overrides, interfaces);
+    }
+
+    private static HashSet<String> overrideNames(String... names) {
+        return new HashSet<>(java.util.Arrays.asList(names));
+    }
+
+    private static HashSet<ClassDescriptor> interfaceDescriptors(Class<?>... interfaces) {
+        HashSet<ClassDescriptor> descriptors = new HashSet<>();
+        for (Class<?> iface : interfaces) {
+            descriptors.add(new ClassInfo(iface));
+        }
+        return descriptors;
+    }
+
+    private static List<String> methodNames(MethodDescriptor[] methods) {
+        List<String> names = new ArrayList<>();
+        for (MethodDescriptor method : methods) {
+            names.add(method.getName());
+        }
+        return names;
+    }
+
+    @Test
+    public void getSupportedMethods_interfaceProxy_includes_supplied_default_methods() throws NoSuchMethodException, InvocationTargetException, IllegalAccessException {
+        MethodDescriptor[] methods = invokeGetSupportedMethods(
+                DefaultMethodInterface.class,
+                overrideNames("onDefaultEvent", "onInheritedDefaultEvent"),
+                interfaceDescriptors());
+
+        List<String> names = methodNames(methods);
+        Assert.assertTrue(names.contains("onAbstractEvent"));
+        Assert.assertTrue(names.contains("onDefaultEvent"));
+        Assert.assertTrue(names.contains("onInheritedDefaultEvent"));
+        Assert.assertFalse(names.contains("onUnsuppliedEvent"));
+        Assert.assertEquals(names.size(), new HashSet<>(names).size());
+    }
+
+    @Test
+    public void getSupportedMethods_interfaceProxy_preserves_unsupplied_defaults() throws NoSuchMethodException, InvocationTargetException, IllegalAccessException {
+        MethodDescriptor[] methods = invokeGetSupportedMethods(
+                DefaultMethodInterface.class,
+                overrideNames(),
+                interfaceDescriptors());
+
+        List<String> names = methodNames(methods);
+        Assert.assertTrue(names.contains("onAbstractEvent"));
+        Assert.assertFalse(names.contains("onDefaultEvent"));
+        Assert.assertFalse(names.contains("onInheritedDefaultEvent"));
+        Assert.assertFalse(names.contains("onUnsuppliedEvent"));
+    }
+
+    @Test
+    public void getSupportedMethods_classPlusInterfaceProxy_includes_supplied_default_methods() throws NoSuchMethodException, InvocationTargetException, IllegalAccessException {
+        MethodDescriptor[] methods = invokeGetSupportedMethods(
+                Object.class,
+                overrideNames("onDefaultEvent"),
+                interfaceDescriptors(DefaultMethodInterface.class));
+
+        MethodDescriptor defaultEvent = null;
+        for (MethodDescriptor method : methods) {
+            if (method.getName().equals("onDefaultEvent")) {
+                defaultEvent = method;
+            }
+        }
+
+        List<String> names = methodNames(methods);
+        Assert.assertNotNull(defaultEvent);
+        Assert.assertTrue(defaultEvent.isInterfaceMethod());
+        Assert.assertTrue(names.contains("onAbstractEvent"));
+        Assert.assertFalse(names.contains("onInheritedDefaultEvent"));
+        Assert.assertFalse(names.contains("onUnsuppliedEvent"));
+    }
+
+    @Test
+    public void getSupportedMethods_classProxy_includes_default_from_implemented_interface_hierarchy() throws NoSuchMethodException, InvocationTargetException, IllegalAccessException {
+        MethodDescriptor[] methods = invokeGetSupportedMethods(
+                ClassImplementingDefaultInterface.class,
+                overrideNames("onDefaultEvent", "onInheritedDefaultEvent"),
+                interfaceDescriptors());
+
+        List<String> names = methodNames(methods);
+        Assert.assertTrue(names.contains("onDefaultEvent"));
+        Assert.assertTrue(names.contains("onInheritedDefaultEvent"));
+        Assert.assertFalse(names.contains("onAbstractEvent"));
+        Assert.assertFalse(names.contains("onUnsuppliedEvent"));
+        Assert.assertEquals(names.size(), new HashSet<>(names).size());
+    }
+
+    @Test
+    public void getSupportedMethods_deduplicates_default_redeclared_as_abstract() throws NoSuchMethodException, InvocationTargetException, IllegalAccessException {
+        MethodDescriptor[] methods = invokeGetSupportedMethods(
+                DefaultMethodInterface.class,
+                overrideNames("onDefaultEvent"),
+                interfaceDescriptors(DefaultMethodInterface.class));
+
+        int count = 0;
+        for (MethodDescriptor method : methods) {
+            if (method.getName().equals("onDefaultEvent")) {
+                count++;
+            }
+        }
+        Assert.assertEquals(1, count);
+    }
+
     @Test
     public void isMethodSupported_method_returns_correct_result() throws NoSuchMethodException, InvocationTargetException, IllegalAccessException {
 
